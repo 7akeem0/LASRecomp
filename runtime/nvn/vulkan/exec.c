@@ -1458,7 +1458,7 @@ void vk_exec_init(void) {
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
         bool frag = (sgp.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) && (sgp.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
         const char *qe = getenv("LARECOMP_VK_QUAD_DERIV");
-        maxwell_glsl_quad_deriv = qe ? atoi(qe) != 0 : !frag;
+        maxwell_glsl_quad_deriv = qe ? atoi(qe) != 0 : !frag || g_vk.props.vendorID == 0x1002;  // (test-1014-quadderiv: off on AMD)
         LOG("[vk] fragment quad shuffles %s (%s; subgroup stages %#x, operations %#x)\n",
             maxwell_glsl_quad_deriv ? "through derivatives" : "as subgroup shuffles", qe ? "LARECOMP_VK_QUAD_DERIV" :
             frag ? "the driver has them in fragment shaders" : "the driver has no subgroups in fragment shaders",
