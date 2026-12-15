@@ -416,12 +416,40 @@ static void begin_cb(VkCommandBuffer *cb, bool *begun) {
     pthread_mutex_unlock(&seq_lock);
 }
 
+// Issue #1017 (Arc 140T, Mesa ANV, GPU-bound at 1440p): two pass changes, on by default on Intel (vk_exec_init).
+// clear_fold (LARECOMP_VK_CLEAR_FOLD): begin_pass leaves its vkCmdBeginRendering pending until the next command, so
+// a game clear of a whole target that comes first becomes the attachment's LOAD_OP_CLEAR instead of a load plus
+// vkCmdClearAttachments: on ANV the load op is the fast-clear (CCS / HiZ) path and the old contents are not read.
+// narrow_barrier (LARECOMP_VK_NARROW_PASS_BARRIER): when only render passes wrote since the last pass-start barrier in
+// this command buffer (attachment writes: no dispatch, copy or other work outside a pass, no draw that stores to
+// global memory), the next pass's barrier waits for attachment writes only instead of ALL_COMMANDS / MEMORY_WRITE,
+// which on ANV also flushes the data cache with a full stall at each of the ~40 passes a frame.
+static int clear_fold, narrow_barrier;
+static bool pass_pending;  // (clear_fold) begin_pass ran; its vkCmdBeginRendering is pp_ri, not recorded yet
+static bool pp_placed;     // (the pending pass's color 0 is the placeholder)
+static VkRenderingAttachmentInfo pp_ca[8], pp_da, pp_sa;
+static VkRenderingInfo pp_ri;
+static bool only_att;      // (narrow_barrier) only attachment writes since this command buffer's last pass barrier
+static uint64_t nb_narrow, nb_full, nb_folded;
+
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...);
+static VkCommandBuffer vk_cmd_raw(void);
 VkCommandBuffer vk_cmd(void) {
+    VkCommandBuffer cb = vk_cmd_raw();
+    if (pass_pending) {  // a command for the pending pass: the pass begins first
+        pass_pending = false;
+        rec_CmdBeginRendering(cb, &pp_ri);
+    } else if (!in_pass) {
+        only_att = false;  // (work outside a game pass: copies, dispatches, the other files' passes)
+    }
+    return cb;
+}
+static VkCommandBuffer vk_cmd_raw(void) {
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(&s->main, &s->main_begun);
         ss_forget();  // (a new command buffer starts with no state)
+        only_att = false;  // (the earlier command buffers' work is not attachment writes only)
         if (vk_counter_mode() == 2) {  // this slot's timing counter queries (reset outside any render pass)
             CounterQ *q = &cq[cur_sub];
             if (!q->pool) {
@@ -1196,6 +1224,11 @@ const char *renderer_stats(void) {
              (unsigned long long)__atomic_exchange_n(&stat_deferred, 0, __ATOMIC_RELAXED), (unsigned long long)(stat_snap_bytes >> 10),
              (unsigned long long)stat_snap_copies);  // (overlap: SyncWaits returned early; storage copies made)
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
+    if (clear_fold || narrow_barrier) {  // (issue #1017 switches, above vk_cmd) since the last stats line
+        LOG("[vk] pass barriers: %llu narrow, %llu full; clears folded into the load op: %llu\n", (unsigned long long)nb_narrow,
+            (unsigned long long)nb_full, (unsigned long long)nb_folded);
+        nb_narrow = nb_full = nb_folded = 0;
+    }
     {
         extern void vk_alias_stats(void);
         vk_alias_stats();
@@ -1361,6 +1394,14 @@ void vk_exec_init(void) {
     }
     gpu_timer_on = prof_qp != VK_NULL_HANDLE;
     LOG("[vk] GPU timer %s (dynamic resolution goes by %s)\n", gpu_timer_on ? "on" : "off", gpu_timer_on ? "GPU time" : "frame times");
+    {   // (issue #1017, above vk_cmd) Intel by default (Mesa ANV, Arc 140T test build); =0 / =1 override
+        const char *cf = getenv("LARECOMP_VK_CLEAR_FOLD"), *nb = getenv("LARECOMP_VK_NARROW_PASS_BARRIER");
+        bool intel = g_vk.props.vendorID == 0x8086;
+        clear_fold = cf && *cf ? atoi(cf) != 0 : intel;
+        narrow_barrier = nb && *nb ? atoi(nb) != 0 : intel;
+        LOG("[vk] clears folded into the pass load op %s, narrow pass barriers %s%s\n", clear_fold ? "on" : "off",
+            narrow_barrier ? "on" : "off", cf || nb ? " (LARECOMP_VK_CLEAR_FOLD / LARECOMP_VK_NARROW_PASS_BARRIER)" : " (default for this GPU)");
+    }
     st_defaults();
     // The heap's chunk / lazy decision now, on this thread, before the render thread and the build workers exist:
     // they read gc_shift / gc_lazy directly (a buffer copy can come before any shader was translated)
@@ -1581,8 +1622,22 @@ static void begin_pass(void) {
         if (c > 0 && ++passes_in_sub >= c) renderer_submit();
     }
     st.rt_dirty = false;
-    VkCommandBuffer cb = vk_cmd();
-    vk_barrier_ex(cb, true);  // passes, copies and dispatches see each other's results
+    VkCommandBuffer cb = vk_cmd_raw();  // (raw: not counted as work outside a pass)
+    if (narrow_barrier && only_att) {  // (narrow_barrier, above) only attachment writes to wait for
+        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        rec_CmdPipelineBarrier2(cb, &di);
+        nb_narrow++;
+    } else {
+        vk_barrier_ex(cb, true);  // passes, copies and dispatches see each other's results
+        nb_full++;
+    }
+    only_att = true;
     gw_inval_done(vk_completed_seq());  // (non-coherent heap: the GPU's finished writes)
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
@@ -1717,7 +1772,18 @@ static void begin_pass(void) {
         else LOG(", no depth / stencil");
         LOG(", samples %u\n", pass_samples);
     }
-    rec_CmdBeginRendering(cb, &ri);
+    if (clear_fold) {  // (clear_fold, above) recorded with the pass's first command; clear() may change its load ops
+        memcpy(pp_ca, ca, sizeof ca[0] * pass_ncolor);
+        pp_da = da, pp_sa = sa;
+        pp_ri = ri;
+        pp_ri.pColorAttachments = pass_ncolor ? pp_ca : NULL;
+        pp_ri.pDepthAttachment = has_d ? &pp_da : NULL;
+        pp_ri.pStencilAttachment = has_s ? &pp_sa : NULL;
+        pp_placed = placed;
+        pass_pending = true;
+    } else {
+        rec_CmdBeginRendering(cb, &ri);
+    }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
@@ -1891,12 +1957,24 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
     begin_pass();
-    VkCommandBuffer cb = vk_cmd();
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     VkRect2D rect = scissor_rect();
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+    // (clear_fold) nothing drawn in the pass yet and the clear covers its whole area: the attachments' load op
+    if (simple && pass_pending && !pp_placed && !rect.offset.x && !rect.offset.y &&
+        rect.extent.width == pp_ri.renderArea.extent.width && rect.extent.height == pp_ri.renderArea.extent.height) {
+        if (index >= 0) {
+            pp_ca[index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(pp_ca[index].clearValue.color.float32, color, 16);
+        }
+        if (depth && pass_depth) pp_da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, pp_da.clearValue.depthStencil.depth = dval;
+        if (stencil && pass_stencil) pp_sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, pp_sa.clearValue.depthStencil.stencil = sval;
+        nb_folded++;
+        return;
+    }
+    VkCommandBuffer cb = vk_cmd();
     if (simple) {
         VkClearAttachment a[2];
         uint32_t n = 0;
@@ -7439,6 +7517,7 @@ static void draw_(CmdRec *r, bool indexed) {
                         (pr->vi->uses_gmem ? 1u << STAGE_VERTEX : 0) | (pr->fi->uses_gmem ? 1u << STAGE_FRAGMENT : 0));
     if (pr->vi->uses_gmem_store) vc_mark_sbufs(0);
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1);
+    if (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) only_att = false;  // (narrow_barrier: not attachment writes only)
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)
